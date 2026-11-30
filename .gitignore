@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- Proyecto ---
+.env
+secrets/*
+!secrets/.gitkeep
+logs/
+config/
+plugins/
+__pycache__/
+.pytest_cache/
+# Correos reales de ejemplo: no los subas a un repo público
+tests/fixtures/*.eml

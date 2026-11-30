@@ -1,0 +1,165 @@
+name: control-gastos
+
+# Airflow 3.3 con LocalExecutor (sin Redis ni Celery: sobra para un uso personal).
+# Basado en el docker-compose oficial de Airflow 3.3.2.
+x-airflow-common: &airflow-common
+  build: .
+  image: control-gastos-airflow:3.3.2
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${AIRFLOW_DB_NAME}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Lima
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}   # debe ser el mismo en todos los componentes
+    AIRFLOW__API_AUTH__JWT_ISSUER: airflow
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY}   # firma las peticiones de logs; igual en todos los componentes
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    TZ: America/Lima
+    # --- Configuración del pipeline (Connection y Variables por variables de entorno) ---
+    AIRFLOW_CONN_GASTOS_DB: postgresql://${GASTOS_DB_USER}:${GASTOS_DB_PASSWORD}@postgres:5432/${GASTOS_DB_NAME}
+    AIRFLOW_VAR_LLM_PROVIDER: ${LLM_PROVIDER:-ollama}         # ollama (local) o gemini
+    AIRFLOW_VAR_OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+    AIRFLOW_VAR_OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:14b}
+    AIRFLOW_VAR_GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    AIRFLOW_VAR_GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-latest}
+    AIRFLOW_VAR_GEMINI_PAUSA_SEG: ${GEMINI_PAUSA_SEG:-4}
+    AIRFLOW_VAR_GMAIL_QUERY: ${GMAIL_QUERY:-}
+    AIRFLOW_VAR_GMAIL_TOKEN_PATH: /opt/airflow/secrets/gmail_token.json
+    AIRFLOW_VAR_TC_SERIE_BCRP: ${TC_SERIE_BCRP:-PD04640PD}
+    AIRFLOW_VAR_TELEGRAM_BOT_TOKEN: ${TELEGRAM_CRED:-}  # bot de las alertas de presupuesto
+    AIRFLOW_VAR_TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    AIRFLOW_VAR_PRESUPUESTO_MENSUAL: ${PRESUPUESTO_MENSUAL:-6000}
+    AIRFLOW_VAR_PRESUPUESTO_UBER: ${PRESUPUESTO_UBER:-1000}
+    AIRFLOW_VAR_PRESUPUESTO_HORMIGA: ${PRESUPUESTO_HORMIGA:-1000}
+    AIRFLOW_VAR_PDF_PASSWORD: ${CLAVE_PDF:-}                # clave de los PDF de estados de cuenta (se oculta en logs)
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./config:/opt/airflow/config
+    - ./plugins:/opt/airflow/plugins
+    - ./secrets:/opt/airflow/secrets:ro
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # para llegar a Ollama, que corre en el host
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}          # metadatos de Airflow
+      GASTOS_DB_NAME: ${GASTOS_DB_NAME}        # BD de gastos (la crea 01-init.sh)
+      GASTOS_DB_USER: ${GASTOS_DB_USER}
+      GASTOS_DB_PASSWORD: ${GASTOS_DB_PASSWORD}
+      TZ: America/Lima
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./postgres/schema.sql:/schema/gastos.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"                  # solo local (DBeaver, Power BI, Metabase...)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${AIRFLOW_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/{logs,dags,plugins,config}
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,plugins,config}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    user: "0:0"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:            # con LocalExecutor también ejecuta las tareas
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-apiserver:
+        condition: service_healthy
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  app:                          # notas, ingresos manuales, balance y chat: http://localhost:8501
+    build: ./app
+    image: control-gastos-app:latest
+    restart: unless-stopped
+    environment:
+      GASTOS_DB_NAME: ${GASTOS_DB_NAME}
+      GASTOS_DB_USER: ${GASTOS_DB_USER}
+      GASTOS_DB_PASSWORD: ${GASTOS_DB_PASSWORD}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:14b}
+      TZ: America/Lima
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Ollama corre en el host
+    ports:
+      - "0.0.0.0:8501:8501"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # No hay triggerer: el DAG no usa tareas diferibles. Si algún día lo necesitas,
+  # agrega un servicio igual a los de arriba con `command: triggerer`.
+
+volumes:
+  pg_data:
